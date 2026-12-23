@@ -1,0 +1,57 @@
+name: Publish radar
+on:
+  push:
+    branches: [main]
+    paths: ['radar.py', '.github/workflows/release.yml']
+  workflow_dispatch:
+concurrency:
+  group: publish-radar
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-tk
+          /usr/bin/python3 -m unittest -v test_radar
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    if: github.ref == 'refs/heads/main' && github.repository == 'sussydoge96830-pixel/CS2Radar'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify version and publish only radar.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .immutable)" = true
+          tag=$(sed -nE 's/^APP_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$/v\1/p' radar.py)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          digest="sha256:$(sha256sum radar.py | cut -d' ' -f1)"
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ "$latest" != "$tag" ]]; then
+            test "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" = "$tag"
+            if ! gh release view "$tag" >/dev/null 2>&1; then
+              gh release create "$tag" --draft --target "$GITHUB_SHA" --title "CS2Radar $tag" --notes "Windows radar update" radar.py
+            fi
+            test "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true
+            test "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
+            mkdir -p "$RUNNER_TEMP/check"
+            gh release download "$tag" --dir "$RUNNER_TEMP/check" --pattern radar.py
+            cmp radar.py "$RUNNER_TEMP/check/radar.py"
+            gh release edit "$tag" --draft=false --latest
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" | jq -e --arg v "$tag" --arg d "$digest" '.immutable and .tag_name==$v and (.assets|length)==1 and .assets[0].name=="radar.py" and .assets[0].digest==$d'

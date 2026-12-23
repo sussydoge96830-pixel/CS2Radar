@@ -1,0 +1,90 @@
+import time,tempfile,unittest
+from pathlib import Path
+from unittest.mock import Mock,patch
+from urllib.parse import urlparse,parse_qs
+import radar as r
+N='Sticker | Demo'
+BAD='Souvenir P250 | Black & Tan (Well-Worn)'
+def cfg(capital=3000):
+ return dict(fx=1,available=capital,capital=capital,budget=5000,entry=0,money=[str(capital)]+['']*4,names=[BAD],rules=[[6000,0]],metrics={},cfg=r.policy(),hooks=['']*4,key='',sync=False,sh='demo',cancel=Mock(is_set=lambda:False,wait=lambda s:False))
+def score(capital=3000,cost=20,net=40,qty=20,n=N,monthly=6000,days=None):
+ c=cfg(capital)
+ c['metrics'][n]=dict(volume=monthly,active=28,cv=.1,jump=.01)
+ return r.rank({n:{str(i):cost for i in range(qty)}},{n:(days or [400]*7,[(net,qty)],time.time(),'cs2.sh')},1,c)
+class Test(unittest.TestCase):
+ def test_limits(self):
+    for cap in (1000,2000,3000):
+        for price in (3500,cap+1):
+            self.assertFalse(score(cap,price,price+999))
+        a=score(cap)
+        self.assertTrue(a)
+        self.assertLessEqual(a[0]['cost'],cap*.25)
+    self.assertFalse(score(3000,10,15,20))
+    self.assertFalse(score(3000,3500,3600,1))
+    self.assertFalse(score(3000,20,40,20,BAD))
+    self.assertFalse(score(monthly=3))
+    self.assertFalse(score(days=[0,0,0,0,0,0,900]))
+    self.assertFalse(score(monthly=2999))
+    self.assertTrue(score(n='Revolution Case'))
+    self.assertTrue(score(n='Example Capsule'))
+ def test_bulk(self):
+    for cap in (1000,2000,3000):
+        c=cfg(cap);c['entry']=5
+        names=['Sticker | Demo'+str(i) for i in range(40)]
+        c['metrics']={n:dict(volume=9000,active=30,cv=.1,jump=.05) for n in names}
+        flow={n:([1000]*7,[(60,3),(50,35),(1,12)],time.time(),'cs2.sh') for n in names}
+        lots={n:{str(i):20 for i in range(50)} for n in names}
+        z=r.rank(lots,flow,1,c)
+        assert z and sum(row['cost'] for row in z)<=.8*cap and max(row['cost'] for row in z)<=.25*cap
+        assert all(len(row['units'])<=38 and row['cost']==len(row['units'])*21 for row in z)
+        c['available']=0;assert not r.rank(lots,flow,1,c)
+        c['available']=cap;c['metrics']={};assert not r.rank(lots,flow,1,c)
+ def test_scan(self):
+    now=time.time()
+    iso=lambda s:r.dt.datetime.fromtimestamp(s,r.dt.timezone.utc).isoformat()
+    names=[BAD,'Sticker | Thin']+['Sticker | Test '+str(i) for i in range(120)]
+    queries=[]
+    def mock_api(key,body=None):
+        if body is None:return {n:dict(collected_at=iso(now),depth=dict(bids=dict(prices=[55],volumes=[5000]))) for n in names}
+        assert BAD not in body['items'] and len(body['items'])<=100
+        return {n:dict(data=[dict(bucket=iso(now-3600-i*86400),volume=1 if n.endswith('Thin') else 500,price=55) for i in range(30)]) for n in body['items']}
+    def mock_fetch(url,body=None,key=''):
+        q=parse_qs(urlparse(url).query);n=q['market_hash_name'][0]
+        assert n!=BAD and n!='Sticker | Thin'
+        queries.append(n)
+        return {'data':[dict(item=dict(market_hash_name=n),price=p,type='buy_now',id=str(len(queries)*100+i)) for i,p in enumerate([350000]+[2000]*30)]}
+    with tempfile.TemporaryDirectory() as d,patch.object(r,'folder',Path(d)),patch.object(r,'api',mock_api),patch.object(r,'fetch',mock_fetch),patch.object(r,'post',return_value=True) as send:
+        sess=r.Session();sess.lastmarket=now
+        sess.scan(cfg(1000))
+        assert len(queries)==10 and all(BAD not in call.args[2] for call in send.call_args_list)
+        rows=[]
+        while not r.events.empty():
+            op,x=r.events.get()
+            if op=='data':rows=x[3]
+        assert rows and sum(y['cost'] for y in rows)<=800
+        assert all(y['metrics']['active']>=25 and y['cycle']>=16 for y in rows)
+        queries.clear();sess.scan(dict(cfg(),sh=''));assert not queries
+if __name__=='__main__':unittest.main()
+
+class DiscordTest(unittest.TestCase):
+ def test_hooks(self):
+    c=cfg();c['hooks']=['https://discord.com/api/webhooks/'+'0'*18+'/'+str(i)*50 for i in range(4)]
+    with tempfile.TemporaryDirectory() as d,patch.object(r,'folder',Path(d)),patch.object(r,'fetch',return_value={'id':'123456'}) as send:
+        r.startup_notice(c,True)
+        assert send.call_count==4
+        assert all(m.args[0].endswith('?wait=true') and m.args[1]['allowed_mentions']=={'parse':[]} for m in send.call_args_list)
+        r.startup_notice(c,True);assert send.call_count==5
+        send.side_effect=[r.error.HTTPError('',404,'',{},None),{'id':'1'}]
+        assert r.digest(c,'empty') and send.call_args.args[0].startswith(c['hooks'][3])
+        send.side_effect=[r.error.HTTPError('',429,'',{'Retry-After':'0.1'},None),{'id':'2'}]
+        with patch.object(r.time,'sleep') as pause:
+            assert r.post(c,1,'test') and pause.call_count==1
+        send.side_effect=None;send.reset_mock()
+        c['hooks'][3]='';c['sh']=''
+        r.Session().scan(c)
+        assert send.call_count==1 and send.call_args.args[0].startswith(c['hooks'][2])
+class Simple(unittest.TestCase):
+ def test_empty(self):
+    self.assertEqual(r.plain([], '這輪先不買。每天至少多 NT$10 的 Steam 餘額。',1000)[0],'這輪先不買')
+    self.assertIn('查不到',r.plain([],'cs2.sh',1000)[0])
+    self.assertIn('核價',r.plain(score(),'',1000)[0])
