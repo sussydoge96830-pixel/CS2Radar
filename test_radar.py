@@ -6,11 +6,11 @@ import radar as r
 N='Sticker | Demo'
 BAD='Souvenir P250 | Black & Tan (Well-Worn)'
 def cfg(capital=3000):
- return dict(fx=1,available=capital,capital=capital,budget=5000,entry=0,money=[str(capital)]+['']*4,names=[BAD],rules=[[6000,0]],metrics={},cfg=r.policy(),hooks=['']*4,key='',sync=False,sh='demo',cancel=Mock(is_set=lambda:False,wait=lambda s:False))
+ return dict(fx=1,available=capital,capital=capital,budget=5000,entry=0,money=[str(capital)]+['']*4,names=[BAD],rules=[[6000,0]],metrics={},cfg=r.policy(),hooks=['']*4,key='',sync=False,cancel=Mock(is_set=lambda:False,wait=lambda s:False))
 def score(capital=3000,cost=20,net=40,qty=20,n=N,monthly=6000,days=None):
  c=cfg(capital)
  c['metrics'][n]=dict(volume=monthly,active=28,cv=.1,jump=.01)
- return r.rank({n:{str(i):cost for i in range(qty)}},{n:(days or [400]*7,[(net,qty)],time.time(),'cs2.sh')},1,c)
+ return r.rank({n:{str(i):cost for i in range(qty)}},{n:(days or [400]*7,[(net,qty)],time.time(),r.PUBLIC)},1,c)
 class Test(unittest.TestCase):
  def test_limits(self):
     for cap in (1000,2000,3000):
@@ -32,7 +32,7 @@ class Test(unittest.TestCase):
         c=cfg(cap);c['entry']=5
         names=['Sticker | Demo'+str(i) for i in range(40)]
         c['metrics']={n:dict(volume=9000,active=30,cv=.1,jump=.05) for n in names}
-        flow={n:([1000]*7,[(60,3),(50,35),(1,12)],time.time(),'cs2.sh') for n in names}
+        flow={n:([1000]*7,[(60,3),(50,35),(1,12)],time.time(),r.PUBLIC) for n in names}
         lots={n:{str(i):20 for i in range(50)} for n in names}
         z=r.rank(lots,flow,1,c)
         assert z and sum(row['cost'] for row in z)<=.8*cap and max(row['cost'] for row in z)<=.25*cap
@@ -41,29 +41,35 @@ class Test(unittest.TestCase):
         c['available']=cap;c['metrics']={};assert not r.rank(lots,flow,1,c)
  def test_scan(self):
     now=time.time()
-    iso=lambda s:r.dt.datetime.fromtimestamp(s,r.dt.timezone.utc).isoformat()
-    names=[BAD,'Sticker | Thin']+['Sticker | Test '+str(i) for i in range(120)]
     queries=[]
-    def mock_api(key,body=None):
-        if body is None:return {n:dict(collected_at=iso(now),depth=dict(bids=dict(prices=[55],volumes=[5000]))) for n in names}
-        assert BAD not in body['items'] and len(body['items'])<=100
-        return {n:dict(data=[dict(bucket=iso(now-3600-i*86400),volume=1 if n.endswith('Thin') else 500,price=55) for i in range(30)]) for n in body['items']}
+    def page(n,currency=30,age=0):
+        import json
+        def state(key,data):
+            return dict(state=dict(data=data,status="success",dataUpdatedAt=(now-age)*1000),queryKey=["market",key,730,n])
+        chart=dict(ecurrency=currency,prices=[dict(time=int(now//3600)*3600-3600-i*86400,purchases=500,price_median=55) for i in range(30)])
+        bids=dict(eCurrency=currency,amtMaxBuyOrder=5500,rgCompactBuyOrders=[5500,40,5200,30])
+        return json.dumps(json.dumps([state("pricehistory",chart),state("orderbook",bids)],separators=(',',':')))
+    self.assertRaises(ValueError,r.public_quote,N,page(N,age=1801),32,now)
+    self.assertRaises(ValueError,r.public_quote,N,page(N,3),32,now)
+    self.assertRaises(ValueError,r.public_quote,N,page(BAD),32,now)
+    self.assertEqual(r.public_quote(N,page(N,1),32,now)[1]['volume'],15000)
+    self.assertEqual(r.public_quote(N,page(N),32,now)[0][1][0],(45,40))
     def mock_fetch(url,body=None,key=''):
         q=parse_qs(urlparse(url).query);n=q['market_hash_name'][0]
         assert n!=BAD and n!='Sticker | Thin'
         queries.append(n)
         return {'data':[dict(item=dict(market_hash_name=n),price=p,type='buy_now',id=str(len(queries)*100+i)) for i,p in enumerate([350000]+[2000]*30)]}
-    with tempfile.TemporaryDirectory() as d,patch.object(r,'folder',Path(d)),patch.object(r,'api',mock_api),patch.object(r,'fetch',mock_fetch),patch.object(r,'post',return_value=True) as send:
+    with tempfile.TemporaryDirectory() as d,patch.object(r,'folder',Path(d)),patch.object(r,'readpage',page),patch.object(r,'fetch',mock_fetch),patch.object(r,'post',return_value=True) as send:
         sess=r.Session();sess.lastmarket=now
         sess.scan(cfg(1000))
-        assert len(queries)==10 and all(BAD not in call.args[2] for call in send.call_args_list)
+        assert len(queries)==8 and all(BAD not in call.args[2] for call in send.call_args_list)
         rows=[]
         while not r.events.empty():
             op,x=r.events.get()
             if op=='data':rows=x[3]
         assert rows and sum(y['cost'] for y in rows)<=800
         assert all(y['metrics']['active']>=25 and y['cycle']>=16 for y in rows)
-        queries.clear();sess.scan(dict(cfg(),sh=''));assert not queries
+        queries.clear();sess.steam_until=now+1800;sess.scan(cfg());assert not queries
 if __name__=='__main__':unittest.main()
 
 class DiscordTest(unittest.TestCase):
@@ -80,11 +86,11 @@ class DiscordTest(unittest.TestCase):
         with patch.object(r.time,'sleep') as pause:
             assert r.post(c,1,'test') and pause.call_count==1
         send.side_effect=None;send.reset_mock()
-        c['hooks'][3]='';c['sh']=''
+        c['hooks'][3]='';c['money'][0]='0'
         r.Session().scan(c)
         assert send.call_count==1 and send.call_args.args[0].startswith(c['hooks'][2])
 class Simple(unittest.TestCase):
  def test_empty(self):
     self.assertEqual(r.plain([], '這輪先不買。每天至少多 NT$10 的 Steam 餘額。',1000)[0],'這輪先不買')
-    self.assertIn('查不到',r.plain([],'cs2.sh',1000)[0])
+    self.assertIn('沒查完',r.plain([],'Steam 暫停查詢',1000)[0])
     self.assertIn('核價',r.plain(score(),'',1000)[0])
