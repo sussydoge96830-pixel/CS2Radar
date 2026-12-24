@@ -19,7 +19,7 @@ class Test(unittest.TestCase):
         a=score(cap)
         self.assertTrue(a)
         self.assertLessEqual(a[0]['cost'],cap*.25)
-    self.assertFalse(score(3000,10,15,20))
+    self.assertEqual(score(3000,10,15,20)[0]['gain'],100)
     self.assertFalse(score(3000,3500,3600,1))
     self.assertFalse(score(3000,20,40,20,BAD))
     self.assertFalse(score(monthly=3))
@@ -188,4 +188,24 @@ class Orders(unittest.TestCase):
     with patch.object(r,'fetch',return_value={'success':True}) as send:
         self.assertIn('核對交付',r.send_order(ticket,'mock',N,400))
         self.assertEqual(send.call_count,1)
+class Small(unittest.TestCase):
+ def test_migration(self):
+    old=dict(objective=10,minimum=30,daily=10,monthly=3500,cashrate=78)
+    cfg6=r.saved_policy(old)
+    self.assertEqual([cfg6[k] for k in old],[6,1,0,3500,78])
+    self.assertEqual(r.saved_policy(dict(old,minimum=15))['daily'],10)
+    self.assertEqual(r.saved_policy(dict(old,profile6='custom'))['minimum'],30)
+ def test_small(self):
+    for capital in (1000,2000,3000):
+        c=cfg(capital);c['cfg']['cashrate']=80
+        c['metrics'][N]=dict(active=30,volume=12000,cv=.08,jump=.01)
+        flow={N:([400]*7,[(10,1)],time.time(),r.PUBLIC)}
+        def check(price):return r.rank({N:{'1':price}},flow,1,c)
+        self.assertEqual(check(7)[0]['profit'],1)
+        self.assertFalse(check(7.01))
+        self.assertFalse(check(9))
+        c['cfg']['daily']=10
+        self.assertFalse(check(7))
+        c['cfg']['daily']=0;c['metrics'][N]['volume']=100
+        self.assertFalse(check(7))
 if __name__=='__main__':unittest.main()

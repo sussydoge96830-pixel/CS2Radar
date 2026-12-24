@@ -8,7 +8,7 @@ folder = Path(os.getenv('LOCALAPPDATA',str(Path.home()))) / 'CS2Radar'
 zone = dt.timezone(dt.timedelta(hours=8))
 def now(): return dt.datetime.now(zone)
 import runtime4 as rt
-APP_VERSION="6.0.0"
+APP_VERSION="6.0.1"
 class NoRedirect(request.HTTPRedirectHandler):
     def redirect_request(self,*args): return None
 import sys, ctypes, threading, queue, webbrowser
@@ -143,7 +143,7 @@ class ListingRedirect(request.HTTPRedirectHandler):
         if not re.fullmatch('https://steamcommunity[.]com/market/listings/730/G[0-9A-Fa-f]+',newurl):return None
         return super().redirect_request(req,fp,code,msg,headers,newurl)
 def readpage(n):
-    req=request.Request(steamurl(n),headers={'User-Agent':'CS2Radar/6.0.0','Accept-Encoding':'gzip','Accept-Language':'zh-TW,en;q=0.7'})
+    req=request.Request(steamurl(n),headers={'User-Agent':'CS2Radar/6.0.1','Accept-Encoding':'gzip','Accept-Language':'zh-TW,en;q=0.7'})
     with request.build_opener(ListingRedirect).open(req,timeout=9) as response:
         f=gzip.GzipFile(fileobj=response) if response.headers.get('Content-Encoding')=='gzip' else response
         return f.read(4000000).decode('utf8')
@@ -253,7 +253,13 @@ def free_scan(session,c,active,fx,started,ready=None):
     events.put(('progress',(len(out)+ignored,len(names))))
     return list(out),out,issue
 DAY=86400
-def policy():return dict(reserve=20,share=25,participation=5,objective=10,minimum=30,daily=10,bulk=100,marketfee=5,interval=30,paper=True,adapt=True,waitdays=1,monthly=3000,velocity=100)
+def policy():return dict(reserve=20,share=25,participation=5,objective=6,minimum=1,daily=0,bulk=100,marketfee=5,interval=30,paper=True,adapt=True,waitdays=1,monthly=3000,velocity=100)
+def saved_policy(saved):
+    # Only migrate the previous factory thresholds. Preserve user-defined limits.
+    cfg={**policy(),**saved}
+    if 'profile6' not in saved and all(saved.get(k,v)==v for k,v in [('objective',10),('minimum',30),('daily',10)]):
+        cfg.update(objective=6,minimum=1,daily=0)
+    return cfg
 def moment(t):return dt.datetime.fromtimestamp(t,zone).strftime('%Y-%m-%d %H:%M')
 def ledger():
     f=folder/'ledger5.json'
@@ -325,7 +331,7 @@ def rank(lots,flow,fx,c):
                 stress=[round(sum(math.floor(u[1]*factor*p/95) for u in units)/100-cost,2) for p in (90,80,70)]
                 sell=max(1,math.ceil(len(units)/max(.01,speed*.01)))
                 weight=weights(actual,n) if cfg['adapt'] else 1
-                why=rejection or ('餘額未知' if wallets[venue] is None else '跌價風險' if stress[0]<=0 else '未達門檻' if profit/cost*100<cfg['objective'] or profit<cfg['minimum'] else '達標')
+                why=rejection or ('餘額未知' if wallets[venue] is None else '跌價風險' if stress[0]<=0 else '未達門檻' if profit*100+1e-8<cost*cfg['objective'] or profit<cfg['minimum'] else '達標')
                 return dict(name=n,units=units,cost=cost,net=net,gain=gain,profit=profit,rate=rate,roi=roi,days=days,src=src,t=t,why=why,
                     tone='綠' if why=='達標' else '黃',venue=venue,sell=sell,stress=stress,metrics=metrics,choices=choices,
                     weight=weight,cycle=(7+cfg['waitdays']+sell),score=profit/(7+cfg['waitdays']+sell)*weight/(1+float((metrics or {}).get('cv',0))*3))
@@ -587,7 +593,7 @@ class Session:
         else:lines.append(f"按 {cfg['cashrate']:g}% 換回，估計現金淨差額 {sum(r['profit'] for r in picks):+.2f} 元。")
         for r in picks:
             n=r['name'];q=len(r['units']);green=r['tone']=='綠'
-            line=f"{'🟢' if green else '🟡'} {display(n)[:44]} ×{q} 差額 +{r['gain']:.2f} ({r['roi']:+.1%}) 週銷{sum(r['days'])}"
+            line=f"{'🟢' if green else '🟡'} {display(n)[:44]} ×{q} 差額 +{r['gain']:.2f} ({r['roi']:+.1%}) 週銷{sum(r['days'])}｜估 {r['cycle']:g} 天"
             if not r['rate']:line=line.replace('🟢','🔎')+f"｜保本需換回 {math.ceil(1000*r['cost']/r['net'])/10:.1f}%"
             else:line+=f"｜現金估 {r['profit']:+.2f}"
             lines.append(line)
@@ -745,7 +751,7 @@ def plain(picks,err,cap):
         profit=sum(x['profit'] for x in picks)
         if picks[0]['rate']:
             return f'有 {len(picks)} 款值得核價',f"共花 NT${spent:,.2f}，按 {picks[0]['rate']:g}% 換回，估計可多拿 NT${profit:,.2f}。{days} 天平均每天 NT${profit/days:,.2f}。"
-        return f'有 {len(picks)} 款錢包價差，現金利潤未知',f'共花 NT${spent:,.2f}，Steam 估收 NT${wallet:,.2f}。至少要換回 {math.ceil(1000*spent/wallet)/10:.1f}% 才保本。'
+        return f'有 {len(picks)} 款錢包價差，現金利潤未知',f'估 {days:g} 天，共花 NT${spent:,.2f}，Steam 估收 NT${wallet:,.2f}。至少要換回 {math.ceil(1000*spent/wallet)/10:.1f}% 才保本。'
     if 'HTTP 403' in err or 'HTTP 401' in err:
         return 'CSFloat 拒絕查價' if 'CSFloat' in err else 'Steam 拒絕查價', '請看「紀錄」確認來源。其他平台只供比價。'
     if '未確認餘額' in err:return '可以查價，還不能確認預算','按「填餘額」輸入第三方平台實際可用的台幣金額。'
@@ -777,7 +783,7 @@ def main():
     style.map('Treeview.Heading',background=[('active','#253346')])
     style.map('Treeview',background=[('selected','#205562')],foreground=[('selected','white')])
     auth,rules,warnings=load()
-    cfg={**policy(),**rt.read(folder/'strategy5.json',{})};extra={};blocked={}
+    cfg=saved_policy(rt.read(folder/'strategy5.json',{}));extra={};blocked={}
     headline=StringVar();verdict=StringVar();explain=StringVar();budget_buttons={}
     pool=set(catalog0);live={};market={};picks=[];fx=0;bal=None;page=0;mode='top';session=Session();cancel=threading.Event()
     busy=False;auto=False;timer=None
@@ -896,10 +902,17 @@ def main():
             writefile(folder/'strategy5.json',dict(cfg,cashrate=x));cfg['cashrate']=x
             picks.clear();blocked.clear();flow.clear();issue.set('');render()
         form('每 100 元 Steam 餘額，扣完全部費用可換回幾元？不確定請留空',[('實際可換回的台幣',cfg.get('cashrate') or '')],save)
+    def small():
+        if busy or trading:return msg('請等查價或訂單核對完成。')
+        if not messagebox.askyesno('小額模式','整批估差至少 NT$1、至少 6%，取消每日差額下限。保留預算、成交量與跌價檢查。未填換現比例時只比錢包價差。套用並查價？',parent=root):return
+        new=dict(cfg,objective=6,minimum=1,daily=0,profile6='small')
+        try:writefile(folder/'strategy5.json',new)
+        except OSError:return msg('設定儲存失敗，保留原門檻。')
+        cfg.update(new);picks.clear();blocked.clear();quickscan(auth['capital'])
     def configure():
         labels=['保留現金 %（0–90）','單款上限 %（1–100）','最多占日銷 %（1–10）','最低預估差額 %','最低整批差額 NT$','每三千本金日差額 NT$','批量最低日銷（至少 10）','Market.CSGO 額外費 %','掃描間隔分鐘（15–180）','每天模擬一次（1 開 0 關）','依實績調權重（1 開 0 關）','另等入帳天數（0–60）','最低月成交量','最低日成交量']
         def save(*vals):
-            p=dict(cfg,**dict(zip(policy(),map(number,vals))))
+            p=dict(cfg,profile6='custom',**dict(zip(policy(),map(number,vals))))
             if not (0<=p['waitdays']<=60 and p['monthly']>=1 and p['velocity']>=1 and p['reserve']<=90 and 1<=p['share']<=100 and 1<=p['participation']<=10 and p['bulk']>=10 and 15<=p['interval']<=180 and p['paper'] in (0,1) and p['adapt'] in (0,1)):raise ValueError()
             writefile(folder/'strategy5.json',p);cfg.update(p);picks.clear();render()
         form('風險偏好',[(l,int(cfg[k]) if type(cfg[k])==bool else cfg[k]) for l,k in zip(labels,policy())],save)
@@ -1207,7 +1220,7 @@ def main():
         nonlocal page
         if _:page=0
         sel=tree.selection();tree.delete(*tree.get_children())
-        options={'top':['品名 / 平台','件數 × 均價','Steam 求購/件','整批估收','整批價差','現金估差','週銷量'],'market':['品名','CSFloat 含費','Market 含費','Steam 求購/日','估收/件','單件差額','狀態'],'watch':['品名','CSFloat','外站參考','買價上限','估計價差','提醒','']}
+        options={'top':['品名 / 平台','件數 × 均價','Steam 求購/件','整批估收','錢包差額','現金估差','週銷 / 天數'],'market':['品名','CSFloat 含費','Market 含費','Steam 求購/日','估收/件','單件差額','狀態'],'watch':['品名','CSFloat','外站參考','買價上限','估計價差','提醒','']}
         for k,label in zip('abcdefg',options[mode]):tree.heading(k,text=label)
         def cash(p):
             if not p:return '—'
@@ -1232,7 +1245,7 @@ def main():
             for i,r in enumerate(picks,1):
                 n=r['name'];tone=r['tone']
                 q=len(r['units']);bid=r['metrics'].get('bid')
-                put(n,[display(n)+' · '+r['venue'],f"{q} × {r['cost']/q:.2f}",f"{bid:.2f}" if bid else '—',f"{r['net']:.2f}",f"{r['gain']:+.2f} {r['roi']:+.0%}",f"{r['profit']:+.2f}" if r['rate'] else f"{math.ceil(1000*r['cost']/r['net'])/10:.1f}%",f"{sum(r['days']):,}"],tone=tone)
+                put(n,[display(n)+' · '+r['venue'],f"{q} × {r['cost']/q:.2f}",f"{bid:.2f}" if bid else '—',f"{r['net']:.2f}",f"{r['gain']:+.2f} {r['roi']:+.0%}",f"{r['profit']:+.2f}" if r['rate'] else f"{math.ceil(1000*r['cost']/r['net'])/10:.1f}%",f"{sum(r['days']):,} / {r['cycle']:g}天"],tone=tone)
             counter.set(f'{len(picks)} 款' if picks else '')
             helptext.set('雙擊看哪裡買和為什麼入選。金額都是台幣，Steam 餘額無法直接提現。' if picks else '未達標不湊數。到市場比價查看單件價格。')
         else:
@@ -1435,6 +1448,7 @@ def main():
     btn(quick,'重新查價',lambda:quickscan(auth['capital']))
     btn(quick,'填餘額',funds)
     btn(quick,'換現比例',cash_settings)
+    btn(quick,'小額模式',small)
     overview()
     row=bar(mainbox)
     nav={k:btn(row,name,lambda k=k:switch(k)) for k,name in [('top','今日建議'),('market','市場比價'),('watch','追蹤清單')]}
