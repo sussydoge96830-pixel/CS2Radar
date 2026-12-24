@@ -62,13 +62,13 @@ class Test(unittest.TestCase):
     with tempfile.TemporaryDirectory() as d,patch.object(r,'folder',Path(d)),patch.object(r,'readpage',page),patch.object(r,'fetch',mock_fetch),patch.object(r,'post',return_value=True) as send:
         sess=r.Session();sess.lastmarket=now
         sess.scan(cfg(1000))
-        assert len(queries)==8 and all(BAD not in call.args[2] for call in send.call_args_list)
+        assert len(queries)>8 and all(BAD not in call.args[2] for call in send.call_args_list)
         rows=[]
         while not r.events.empty():
             op,x=r.events.get()
             if op=='data':rows=x[3]
         assert rows and sum(y['cost'] for y in rows)<=800
-        assert all(y['metrics']['active']>=25 and y['cycle']>=16 for y in rows)
+        assert all(y['metrics']['active']>=25 and y['cycle']>=9 for y in rows)
         queries.clear();sess.steam_until=now+1800;sess.scan(cfg());assert not queries
 
 class DiscordTest(unittest.TestCase):
@@ -120,5 +120,72 @@ class Fixes(unittest.TestCase):
         return {'data':[dict(item=dict(market_hash_name=N),price=2000,type='buy_now',id=str(i)) for i in range(20)]}
     with tempfile.TemporaryDirectory() as d,patch.object(r,'folder',Path(d)),patch.object(r,'free_scan',scan),patch.object(r,'fetch',fetch),patch.object(r,'digest') as send,patch.object(r,'post'):
         s=r.Session();s.lastmarket=time.time();s.scan(cfg())
-        self.assertTrue(s.block);self.assertIn(N,send.call_args.args[1])
+        self.assertTrue(s.block);self.assertIn(r.display(N),send.call_args.args[1])
+
+class Orders(unittest.TestCase):
+ def setUp(self):
+    self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+    p=patch.object(r,'folder',Path(self.tmp.name));p.start();self.addCleanup(p.stop)
+    self.c=cfg();self.c.update(tradeEnabled=True,key='mock')
+    self.c['cfg']['cashrate']=80
+    self.c['metrics'][N]=dict(active=30,volume=12000,cv=.08,jump=.01)
+    lots={N:{str(i):20 for i in range(20)}}
+    flow={N:([400]*7,[(40,20)],time.time(),r.PUBLIC)}
+    self.row=r.rank(lots,flow,1,self.c)[0]
+    self.rows=[dict(item=dict(market_hash_name=N),price=2000,type='buy_now',id=str(i)) for i in range(20)]
+    self.balance=dict(user=dict(currency='USD',balance=40000))
+ def verify(self):
+    with patch.object(r,'fetch',side_effect=[self.rows,self.balance]) as send:
+        ticket=r.preflight(self.row,self.c,1)
+        self.assertEqual(send.call_count,2)
+        return ticket
+ def test_no_auto_retry(self):
+    ticket=self.verify();self.assertEqual(ticket['total_price'],40000)
+    with patch.object(r,'fetch',side_effect=TimeoutError) as send:
+        self.assertIn('勿重送',r.send_order(ticket,'mock',N,400))
+        self.assertRaises(FileExistsError,r.send_order,ticket,'mock',N,400)
+        send.assert_called_once_with(r.BUY,ticket,'mock')
+        self.assertNotIn('mock',(r.folder/'pending6.json').read_text())
+ def test_price_change(self):
+    self.rows[2]['price']+=1;self.assertRaises(ValueError,self.verify)
+ def test_funds(self):
+    self.balance['user']['balance']-=1;self.assertRaises(ValueError,self.verify)
+ def test_expired(self):
+    self.row['t']-=1000;self.assertRaises(ValueError,self.verify)
+ def test_disabled(self):
+    self.c['tradeEnabled']=False;self.assertRaises(ValueError,self.verify)
+ def test_partial(self):
+    x=r.lot(N,20,400,time.time(),'CSFloat',800)
+    self.assertRaises(ValueError,r.sell_url,x,time.time())
+    r.fill(x,4,160,x['unlock'])
+    query=parse_qs(urlparse(r.sell_url(x,x['unlock'])).query)
+    self.assertEqual(query['qty[0]'],['16']);self.assertEqual(query['items[0]'],[N])
+    r.fill(x,16,640,x['unlock'])
+    self.assertRaises(ValueError,r.sell_url,x,x['unlock'])
+ def test_wallet_only(self):
+    self.assertEqual(score()[0]['tone'],'黃')
+    for capital in (1000,2000,3000):
+        row=score(capital,10,15,50,days=[1000]*7)[0]
+        self.assertLessEqual(row['cost'],capital*.25)
+ def test_language(self):
+    self.assertIn('貼紙',r.display(N));self.assertTrue(r.match('Revolution Case','革命'))
+ def test_long_digest(self):
+    with patch.object(r,'post',return_value=True) as send:
+        r.digest(self.c,('line '*40+'\n')*20)
+        self.assertGreater(send.call_count,1);self.assertTrue(all(len(a.args[2])<=1800 for a in send.call_args_list))
+ def test_retries(self):
+    self.c['hooks'][2]='https://discord.com/api/webhooks/'+'0'*18+'/'+'1'*45
+    with patch.object(r,'fetch',side_effect=TimeoutError):
+        self.assertFalse(r.post(self.c,2,'new'))
+    path=next((r.folder/'retry6').glob('*.json'))
+    self.assertNotIn(self.c['hooks'][2],path.read_text())
+    with patch.object(r.time,'time',return_value=time.time()+130),patch.object(r,'fetch',return_value={'id':'321'}) as sent:
+        r.retry_notices(self.c)
+        self.assertEqual(sent.call_count,1)
+        self.assertFalse(path.exists())
+ def test_success(self):
+    ticket=self.verify()
+    with patch.object(r,'fetch',return_value={'success':True}) as send:
+        self.assertIn('核對交付',r.send_order(ticket,'mock',N,400))
+        self.assertEqual(send.call_count,1)
 if __name__=='__main__':unittest.main()
