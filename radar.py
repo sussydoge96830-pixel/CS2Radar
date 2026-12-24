@@ -8,7 +8,7 @@ folder = Path(os.getenv('LOCALAPPDATA',str(Path.home()))) / 'CS2Radar'
 zone = dt.timezone(dt.timedelta(hours=8))
 def now(): return dt.datetime.now(zone)
 import runtime4 as rt
-APP_VERSION="5.0.2"
+APP_VERSION="5.0.3"
 class NoRedirect(request.HTTPRedirectHandler):
     def redirect_request(self,*args): return None
 import sys, ctypes, threading, queue, webbrowser
@@ -81,7 +81,8 @@ def post(c,i,msg):
         report(reason(e)+' '+why);return False
 def digest(c,text):
     if post(c,2,text):return True
-    return bool(c['hooks'][3]) and post(c,3,'每日損益頻道無法收件，請檢查設定。\n'+text)
+    if c['hooks'][3]:return post(c,3,'每日損益頻道無法收件，請檢查設定。\n'+text)
+    return False
 def startup_notice(c,monitor):
     f=folder/'notice5.json'
     if not any(c['hooks']):
@@ -112,7 +113,7 @@ class ListingRedirect(request.HTTPRedirectHandler):
         if not re.fullmatch('https://steamcommunity[.]com/market/listings/730/G[0-9A-Fa-f]+',newurl):return None
         return super().redirect_request(req,fp,code,msg,headers,newurl)
 def readpage(n):
-    req=request.Request(steamurl(n),headers={'User-Agent':'CS2Radar/5.0.2','Accept-Encoding':'gzip','Accept-Language':'zh-TW,en;q=0.7'})
+    req=request.Request(steamurl(n),headers={'User-Agent':'CS2Radar/5.0.3','Accept-Encoding':'gzip','Accept-Language':'zh-TW,en;q=0.7'})
     with request.build_opener(ListingRedirect).open(req,timeout=9) as response:
         f=gzip.GzipFile(fileobj=response) if response.headers.get('Content-Encoding')=='gzip' else response
         return f.read(4000000).decode('utf8')
@@ -158,7 +159,7 @@ def public_quote(n,html,fx,nowts):
         if received:bids.append((received,q))
     if not bids:raise ValueError('買價不足')
     return (days[-7:],bids,t,PUBLIC),stats
-def free_scan(session,c,active,fx,started):
+def free_scan(session,c,active,fx,started,ready=None):
     opts=[n for n in c.get('extra',{}) if eligible(n)]
     watch=[n for n in c['names'] if eligible(n)]
     common=catalog0[-5:]+['Fever Case','Gallery Case','Prisma 2 Case','Clutch Case','CS20 Case','Snakebite Case','Spectrum 2 Case','Prisma Case','Danger Zone Case','Horizon Case','Chroma 3 Case','Paris 2023 Legends Sticker Capsule','Paris 2023 Challengers Sticker Capsule','Paris 2023 Contenders Sticker Capsule']
@@ -185,6 +186,7 @@ def free_scan(session,c,active,fx,started):
                 session.quotes[n]=(entry,metrics,fx)
             else:entry,metrics,_=cached
             out[n]=entry;c.setdefault('metrics',{})[n]=metrics
+            if ready and eligible(n) and not risk(entry[0],metrics):ready(n)
         except error.HTTPError as ex:
             ignored+=1
             if ex.code in (401,403,429):
@@ -192,8 +194,13 @@ def free_scan(session,c,active,fx,started):
                 except Exception:delay=1800
                 session.steam_until=time.time()+max(1800,delay)
                 issue='Steam 暫停查詢 HTTP '+str(ex.code);break
-        except (ValueError,KeyError,IndexError,TypeError,OSError,OverflowError) as ex:
+        except (ValueError,KeyError,IndexError,TypeError,OSError,OverflowError,AttributeError) as ex:
             ignored+=1;log(n+' 已跳過 '+reason(ex))
+    # Pool previous batches only while Steam data is fresh.
+    for n,(entry,metrics,rate) in session.quotes.items():
+        if n not in out and len(out)<20 and abs(time.time()-entry[2])<=600 and rate==fx and eligible(n):
+            out[n]=entry;c.setdefault('metrics',{})[n]=metrics
+            if ready and not risk(entry[0],metrics):ready(n)
     session.quotes={k:v for k,v in session.quotes.items() if abs(time.time()-v[0][2])<900}
     if ignored and not issue:issue=f'已跳過 {ignored} 款缺報價或成交資料的商品。'
     return list(out),out,issue
@@ -226,6 +233,8 @@ def weights(rows,name):
 def rank(lots,flow,fx,c):
     if not fx:return []
     cfg={**policy(),**c.get('cfg',{})};capital=c.get('capital',3000)
+    rate=cfg.get('cashrate',0)
+    factor=rate/100 if rate else 1
     actual=c.get('actual',[])
     held={}
     for x in actual:
@@ -256,32 +265,33 @@ def rank(lots,flow,fx,c):
         for venue,offers_ in sources.items():
             units=[];cost=0
             for (a,k),b in zip(sorted(offers_),bids_net):
-                if not 0<a<b or a>c['budget']*100 or cost+a>ceiling:break
+                if not 0<a<math.floor(b*factor) or a>c['budget']*100 or cost+a>ceiling:break
                 units.append((a,b,k));cost+=a
             if not units:continue
             choices.append((units[0][0],venue))
             def make(units,n=n,venue=venue,days=days,src=src,t=t,metrics=metrics,rejection=rejection,speed=speed,choices=choices):
                 cost=sum(u[0] for u in units)/100;net=sum(u[1] for u in units)/100
                 gain=round(net-cost,2);roi=gain/cost
-                stress=[round(sum(u[1]*p//95 for u in units)/100-cost,2) for p in (90,80,70)]
+                profit=round(math.floor(sum(u[1] for u in units)*factor)/100-cost,2)
+                stress=[round(sum(math.floor(u[1]*factor*p/95) for u in units)/100-cost,2) for p in (90,80,70)]
                 sell=max(1,math.ceil(len(units)/max(.01,speed*.01)))
                 weight=weights(actual,n) if cfg['adapt'] else 1
-                why=rejection or ('餘額未知' if wallets[venue] is None else '跌價風險' if stress[0]<=0 else '未達門檻' if roi*100<cfg['objective'] or gain<cfg['minimum'] else '達標')
-                return dict(name=n,units=units,cost=cost,net=net,gain=gain,roi=roi,days=days,src=src,t=t,why=why,
+                why=rejection or ('餘額未知' if wallets[venue] is None else '跌價風險' if stress[0]<=0 else '未達門檻' if profit/cost*100<cfg['objective'] or profit<cfg['minimum'] else '達標')
+                return dict(name=n,units=units,cost=cost,net=net,gain=gain,profit=profit,rate=rate,roi=roi,days=days,src=src,t=t,why=why,
                     tone='綠' if why=='達標' else '黃',venue=venue,sell=sell,stress=stress,metrics=metrics,choices=choices,
-                    weight=weight,cycle=max(16,15+sell),score=gain/max(16,15+sell)*weight/(1+float((metrics or {}).get('cv',0))*3))
+                    weight=weight,cycle=max(16,15+sell),score=profit/max(16,15+sell)*weight/(1+float((metrics or {}).get('cv',0))*3))
             limit=c['rules'][c['names'].index(n)][0] if n in c.get('names',[]) else 0
             possible=[];spent=0;best=None;total_net=0;worst=0
             for u in units:
                 if wallets[venue] is not None and spent+u[0]>wallets[venue]:break
                 if limit and u[0]>limit*100:break
-                possible.append(u);spent+=u[0];total_net+=u[1];worst+=u[1]*90//95
+                possible.append(u);spent+=u[0];total_net+=math.floor(u[1]*factor);worst+=math.floor(u[1]*factor*90/95)
                 if (worst>spent and total_net-spent>=cfg['minimum']*100 and
                         (total_net-spent)*100>=spent*cfg['objective'] and wallets[venue] is not None):
                     best=len(possible)
             if best:candidates.append((make(possible[:best]),make))
             elif possible:blocked[n]='餘額或差額未達標'
-        if not choices:blocked[n]='無正差額或超額'
+        if not choices:blocked[n]='換現後不划算' if rate else '扣費後無差額或超額'
     key=lambda r:(r['tone']=='綠',r['score'])
     plan=[];used=set()
     for r,make in sorted(candidates,key=lambda pair:key(pair[0]),reverse=True):
@@ -298,7 +308,7 @@ def rank(lots,flow,fx,c):
                 if wallets[v] is not None:wallets[v]-=total
                 plan.append(result);used.add(n)
         if len(plan)==20:break
-    if sum(r['gain'] for r in plan)+1e-8<cfg['daily']*max([16]+[r['cycle'] for r in plan]):
+    if sum(r['profit'] for r in plan)+1e-8<cfg['daily']*max([16]+[r['cycle'] for r in plan]):
         for r in plan:blocked[r['name']]='整輪每日差額不足'
         return []
     return sorted(plan,key=key,reverse=True)
@@ -351,7 +361,7 @@ def loopcalc(cost,wallet,buy,sale,fee,withdraw,fixed,days):
     return f'可買 {qty} 件，剩餘錢包 {wallet-qty*buy:.2f}，錢包差額率 {wallet/cost-1:+.1%}\n現金估收 {cash:.2f}，淨損益 {cash-cost:+.2f}，現金報酬率 {cash/cost-1:+.2%}，平均每天 {(cash/cost-1)/days:+.2%}'
 class Session:
     def __init__(self):
-        self.last={};self.old={};self.day='';self.fx=None;self.until=0;self.block=False;self.cursor=0;self.catalog=0;self.market={};self.lastmarket=0;self.steam_until=0;self.next_steam=0;self.quotes={}
+        self.last={};self.old={};self.day='';self.fx=None;self.until=0;self.block=False;self.cursor=0;self.catalog=0;self.market={};self.lastmarket=0;self.steam_until=0;self.next_steam=0;self.quotes={};self.offers={};self.next_float=0
     def scan(self,c):
         def alert(i,label,msg):
             if time.time()-self.last.get(label,0)>21600:
@@ -365,9 +375,9 @@ class Session:
             log(reason)
             if stop.is_set():return
             tag='setup:'+reason
-            if time.time()-self.last.get(tag,0)>3600:
-                delivered=post(c,3,'掃描中止｜'+reason) if c['hooks'][3] else False
-                if not delivered and c.get('summary',True):delivered=post(c,2,'掃描中止｜'+reason)
+            if c.get('summary',True) or time.time()-self.last.get(tag,0)>3600:
+                delivered=post(c,3,'掃描中止｜'+reason) if c['hooks'][3] and time.time()-self.last.get(tag,0)>3600 else False
+                if c.get('summary',True):delivered=post(c,2,'掃描中止｜'+reason) or delivered
                 if delivered:self.last[tag]=time.time()
         if self.until>time.time():return empty('平台限流中，暫停查詢。')
         stamp=now();day=stamp.date().isoformat();fx=c['fx']
@@ -399,21 +409,12 @@ class Session:
         limit=min(c['budget'],c['capital']*cfg['share']/100,max(0,c['capital']*(1-cfg['reserve']/100)-held))
         maxusd=math.floor(100*min(c['available'] or 0,limit)/fx/(1+c['entry']/100))
         lots={};owners={};market={};live={};problem=''
+        preview=c['available'] is None
+        if preview:maxusd=math.floor(100*limit/fx/(1+c['entry']/100))
         if not maxusd and not c.get('extra') and not d['actual'] and not d['paper']:
             return empty('可用預算不足或未取得餘額，未送收購通知。')
         log('先查 Steam 買單及月成交量…')
         active={x['name'] for x in d['actual']+d['paper'] if not complete(x)}
-        names,flow,issue=free_scan(self,c,active,fx,started)
-        if stop.is_set():return
-        if issue and not flow:return empty(issue)
-        if not flow:return empty('沒有有效 Steam 成交和求購資料，不推薦。')
-        viable=[n for n in names if eligible(n) and n in flow and not risk(flow[n][0],c.get('metrics',{}).get(n))]
-        viable.sort(key=lambda n:liquid(flow[n][0]),reverse=True)
-        end=max(1,len(viable))
-        self.cursor%=end
-        batch=viable[self.cursor:]+viable[:self.cursor]
-        targets=list(dict.fromkeys(viable[:2]+batch))[:10]
-        self.cursor=(self.cursor+8)%end
         if time.time()-self.lastmarket>1800 and not getattr(self,'market_busy',False):
             self.market_busy=True
             def refresh():
@@ -424,51 +425,70 @@ class Session:
                 finally:self.market_busy=False
             threading.Thread(target=refresh,daemon=True).start()
         market=self.market if time.time()-self.lastmarket<=1800 else {}
-        events.put(('data',(market,{},fx,[],0,'Steam 通過 '+str(len(viable))+' 種，查第三方同款庫存…')))
-        if self.until>time.time():problem='CSFloat 暫停。'
-        elif self.block:problem='CSFloat 拒絕存取，請檢查金鑰。'
-        elif not maxusd:problem='CSFloat 無可用預算。'
-        elif not targets:problem='近 30 天、7 天成交量或波動未通過。'
-        else:
-            def page(**params):
-                res=fetch('https://csfloat.com/api/v1/listings?'+parse.urlencode(dict(type='buy_now',**params)),key=c['key'])
-                for n,val in offers(res['data'] if isinstance(res,dict) else res):
-                    if n!=params['market_hash_name'] or not eligible(n) or round(val[0]*100)>maxusd:continue
+        tasks=queue.Queue();seen=set();issues=[];failed=set()
+        def gather():
+            while True:
+                n=tasks.get()
+                if n is None or stop.is_set():return
+                if not maxusd or self.block or self.until>time.time():return
+                cache=self.offers.get(n)
+                if cache and time.time()-cache[0]<90 and cache[1]>=maxusd:
+                    rows=cache[2]
+                else:
+                    if time.monotonic()-started>28 and seen:
+                        issues.append('時間到，先顯示完成的比價。');return
+                    delay=self.next_float-time.monotonic()
+                    if delay>0 and stop.wait(delay):return
+                    self.next_float=time.monotonic()+2
+                    try:
+                        log('比對含費買價 · '+n)
+                        params=dict(type='buy_now',market_hash_name=n,sort_by='lowest_price',min_price=1,max_price=maxusd,limit=50)
+                        res=fetch('https://csfloat.com/api/v1/listings?'+parse.urlencode(params),key=c['key'])
+                        rows=list(offers(res['data'] if isinstance(res,dict) else res))
+                        self.offers[n]=(time.time(),maxusd,rows)
+                    except Exception as e:
+                        code=getattr(e,'code',0);failed.add(n)
+                        if code in (401,403):
+                            self.block=True;issues.append('CSFloat '+reason(e)+'，請檢查平台連線。');return
+                        if code==429:
+                            try:delay=int(e.headers['Retry-After'])
+                            except Exception:delay=3600
+                            self.until=time.time()+max(60,delay);issues.append('CSFloat 限流，稍後再查。');return
+                        issues.append('CSFloat '+reason(e)+'，跳過一款。')
+                        if len(failed)>=2:return
+                        continue
+                seen.add(n)
+                for name,val in rows:
                     ident=val[2]
-                    if not ident.isascii() or not ident.isdigit():continue
+                    if name!=n or not ident.isascii() or not ident.isdigit() or round(val[0]*100)>maxusd:continue
                     if ident in owners and owners[ident]!=n:continue
-                    owners[ident]=n
-                    lots.setdefault(n,{})[ident]=val[0]
+                    owners[ident]=n;lots.setdefault(n,{})[ident]=val[0]
                     if n not in live or val[0]<live[n][0]:live[n]=val
-                return res.get('cursor') if isinstance(res,dict) else None
-            try:
-                for j,n in enumerate(targets):
-                    if stop.is_set():return
-                    if j and time.monotonic()-started>30:
-                        log('已達本輪時間預算，只評估完成部分。');break
-                    if j and stop.wait(2):return
-                    log(f'查整批 {j+1}/{len(targets)}   ·   {n}')
-                    page(market_hash_name=n,sort_by='lowest_price',min_price=1,max_price=maxusd,limit=50)
-            except Exception as e:
-                code=getattr(e,'code',None)
-                problem='CSFloat '+reason(e)
-                if code in (401,403):
-                    self.block=True;problem+='，已暫停。'+('請檢查授權。' if c['key'] else '設定中未填金鑰。')
-                elif code==429:
-                    try:wait=int(e.headers.get('Retry-After',3600))
-                    except Exception:wait=3600
-                    self.until=time.time()+max(3600,wait);problem+='，至少一小時後再試。'
-                alert(3,'error',problem)
+                if n in live:
+                    log(f'已比價 {len(live)} 款｜{n} 每件含費約 NT${live[n][0]*fx*(1+c["entry"]/100):.2f}')
+        def worker():
+            try:gather()
+            except Exception as e:issues.append('CSFloat 查詢失敗 '+reason(e))
+        lane=threading.Thread(target=worker,daemon=True);lane.start()
+        try:names,flow,issue=free_scan(self,c,active,fx,started,tasks.put)
+        finally:tasks.put(None);lane.join()
         if stop.is_set():return
-        if problem:lots.clear()
+        if not flow:return empty(issue or '沒有有效 Steam 成交和求購資料，不推薦。')
+        viable=[n for n in names if eligible(n) and not risk(flow[n][0],c['metrics'][n])]
+        market=self.market if time.time()-self.lastmarket<=1800 else {}
+        if self.block and not issues:issues.append('CSFloat 拒絕存取，請檢查平台連線。')
+        if not maxusd:issues.append('CSFloat 無可用預算。')
+        problem=' '.join(dict.fromkeys(issues))
+        if preview:problem+=' 未確認餘額，僅供比價。'
+        self.offers={n:x for n,x in self.offers.items() if time.time()-x[0]<90}
         for n in c.get('extra',{}):
             if eligible(n):lots.setdefault(n,{})
-        if time.monotonic()-started>30:problem+=' 有時間限制，僅評估本輪已查到的掛單。'
+
         if issue:problem+=' '+issue
         if not fx:problem+=' 缺台幣匯率。'
-        if c['available'] is None:problem+=' 請先填 CSFloat 可用餘額。'
+
         picks=rank(lots,flow,fx,c)
-        if cfg['paper'] and d['last']!=day:
+        if cfg['paper'] and d['last']!=day and not self.block and not issues:
             virtual=dict(c,capital=3000,available=max(0,3000-sum(x['cost'] for x in d['paper'])),actual=d['paper'],blocked={},extra={})
             simulate(d,flow,rank(lots,flow,fx,virtual),time.time(),day)
         for x in d['actual']:
@@ -484,27 +504,36 @@ class Session:
         for n in flow:
             why=risk(flow[n][0],c.get('metrics',{}).get(n))
             if why:c.setdefault('blocked',{})[n]=why
+        for n in viable:
+            if n not in live:c.setdefault('blocked',{}).setdefault(n,'沒有預算內掛單' if n in seen else '未取得買價')
         events.put(('blocked',c.get('blocked',{})))
         if not flow and not issue:problem+=' 查不到有效 Steam 買單和成交紀錄。'
-        if not picks:problem+=f" 這輪先不買。只看好賣的商品，整批每天至少多 NT${cfg['daily']:g} 的 Steam 餘額。"
+        if not picks:
+            why='沒有符合成交量和穩定度的商品' if not viable else '沒取得預算內的第三方掛單' if not live else '整輪差額太小' if '整輪每日差額不足' in c['blocked'].values() else '扣費後價差或可買數量不足'
+            problem+=f'｜查到 {len(flow)} 款，{len(viable)} 款好賣，{len(live)} 款有買價。{why}。'
         problem+=f' 本輪耗時 {time.monotonic()-started:.1f} 秒。'
         events.put(('flow',flow))
         events.put(('data',(market,live,fx,picks,len(live),problem)))
         lines=[f'第三方 → Steam 錢包｜掃描 {len(live)} 種，Steam 資料 {len(flow)} 種。差額非現金。',problem[:180]]
+        if not picks:lines.append('本輪沒有符合條件的商品。')
+        elif not cfg.get('cashrate'):lines.append('未填換現比例，以下只比較錢包金額，沒有確認現金利潤。')
+        else:lines.append(f"按 {cfg['cashrate']:g}% 換回，估計現金淨差額 {sum(r['profit'] for r in picks):+.2f} 元。")
         for r in picks:
             n=r['name'];q=len(r['units']);green=r['tone']=='綠'
             line=f"{'🟢' if green else '🟡'} {n[:44]} ×{q} 差額 +{r['gain']:.2f} ({r['roi']:+.1%}) 週銷{sum(r['days'])}"
+            if not r['rate']:line=line.replace('🟢','🔎')+f"｜保本需換回 {math.ceil(1000*r['cost']/r['net'])/10:.1f}%"
+            else:line+=f"｜現金估 {r['profit']:+.2f}"
             lines.append(line)
             if green and c['rules'] and n in c['names']:
                 limit=c['rules'][c['names'].index(n)][0]
                 if limit and max(u[0] for u in r['units'])>limit*100:continue
             if green and r in picks[:3]:
                 link=' <https://csfloat.com/item/'+r['units'][0][2]+'>' if r['venue']=='CSFloat' else '' 
-                alert(0,'steam:'+n,f"【{r['venue']} 核對用】{n} ×{q}，含費 NT${r['cost']:.2f} → Steam 錢包估 NT${r['net']:.2f}，差額 {r['gain']:+.2f} ({r['roi']:+.1%})。7 天 {sum(r['days'])} 件，30 天 {r['metrics']['volume']} 件。以 {r['cycle']} 天估每日錢包差額 {r['gain']/r['cycle']:.2f} 元｜跌 10% 差額 {r['stress'][0]:+.2f}。未下單。\n<{steamurl(n)}>{link}")
+                note=f"現金估 {r['profit']:+.2f} 元（換回 {r['rate']:g}%）" if r['rate'] else f"僅供比價，保本至少換回 {math.ceil(1000*r['cost']/r['net'])/10:.1f}%"
+                alert(0,'steam:'+n,f"【{r['venue']}｜{note}】{n} ×{q}，含費 NT${r['cost']:.2f} → Steam 錢包估 NT${r['net']:.2f}，差額 {r['gain']:+.2f} ({r['roi']:+.1%})。7 天 {sum(r['days'])} 件，30 天 {r['metrics']['volume']} 件。以 {r['cycle']} 天估每日錢包差額 {r['gain']/r['cycle']:.2f} 元｜跌 10% 差額 {r['stress'][0]:+.2f}。未下單。\n<{steamurl(n)}>{link}")
         if c.get('summary',True):
-            if picks or d.get('emptyNotice')!=day:
-                delivered=digest(c,'\n'.join(lines))
-                if delivered and not picks:d['emptyNotice']=day;persist(d)
+            digest(c,'\n'.join(lines))
+        if issues and c['hooks'][3]:alert(3,'source:'+issues[0],issues[0])
         for i,n in enumerate(c['names']):
             if n in live:
                 usd=live[n][0]
@@ -571,11 +600,18 @@ def plain(picks,err,cap):
         spent=sum(x['cost'] for x in picks)
         wallet=sum(x['net'] for x in picks)
         days=max(x['cycle'] for x in picks)
-        return f'有 {len(picks)} 款值得核價',f'共花 NT${spent:,.2f}，估計收到 Steam 餘額 NT${wallet:,.2f}。分 {days} 天算，每天約多 NT${(wallet-spent)/days:.2f}。'
+        profit=sum(x['profit'] for x in picks)
+        if picks[0]['rate']:
+            return f'有 {len(picks)} 款值得核價',f"共花 NT${spent:,.2f}，按 {picks[0]['rate']:g}% 換回，估計可多拿 NT${profit:,.2f}。{days} 天平均每天 NT${profit/days:,.2f}。"
+        return f'有 {len(picks)} 款錢包價差，現金利潤未知',f'共花 NT${spent:,.2f}，Steam 估收 NT${wallet:,.2f}。至少要換回 {math.ceil(1000*spent/wallet)/10:.1f}% 才保本。'
+    if 'HTTP 403' in err or 'HTTP 401' in err:
+        return 'CSFloat 拒絕查價' if 'CSFloat' in err else 'Steam 拒絕查價', '請看「紀錄」確認來源。其他平台只供比價。'
+    if '未確認餘額' in err:return '可以查價，還不能確認預算','按「填餘額」輸入第三方平台實際可用的台幣金額。'
     if '通過 ' in err and '查第三方' in err:return '正在比價',err
     if '缺報價' in err and '這輪先不買' not in err:return '行情暫時讀不到','這輪先跳過，不會使用舊價格。'
     if any(k in err for k in ['可用預算不足','請先填 CSFloat','無可用預算']):return '先確認可用餘額','按「更多 → 填餘額」輸入可用金額，這輪不會買入。'
     if any(k in err for k in ['查詢失敗','限流','連線','拒絕','缺台幣','暫停','沒有有效','HTTP','無法','中止']):return '這輪沒查完','沒有可靠的最新價格，先不買。原因可看「紀錄」。'
+    if '｜查到' in err:return '這輪先不買',err.split('｜')[-1]
     if err:return '這輪先不買','沒有找到在預算內、好賣又有足夠價差的商品。'
     return '想用多少錢？',f'目前預算 NT${cap:,.0f}。選好金額就會開始查價，不會自動扣款。'
 def main():
@@ -708,10 +744,17 @@ def main():
             except Exception as err:return messagebox.showerror('未儲存','請檢查數值、日期、剩餘件數與解鎖時間。'+reason(err),parent=z)
             z.destroy();overview();msg('已儲存。新設定和庫存會在下次掃描套用。')
         btn(bar(z),'確認儲存',submit,True)
+    def cash_settings():
+        def save(value):
+            x=number(value)
+            if not 0<=x<=100:raise ValueError()
+            writefile(folder/'strategy5.json',dict(cfg,cashrate=x));cfg['cashrate']=x
+            picks.clear();blocked.clear();flow.clear();issue.set('');render()
+        form('每 100 元 Steam 餘額，扣完全部費用可換回幾元？不確定請留空',[('實際可換回的台幣',cfg.get('cashrate') or '')],save)
     def configure():
-        labels=['保留現金 %（0–90）','單款上限 %（1–100）','最多占日銷 %（1–10）','最低預估差額 %','最低整批差額 NT$','整輪每日最低錢包差額 NT$','批量最低日銷（至少 10）','Market.CSGO 額外費 %','掃描間隔分鐘（15–180）','每天模擬一次（1 開 0 關）','依實績調權重（1 開 0 關）']
+        labels=['保留現金 %（0–90）','單款上限 %（1–100）','最多占日銷 %（1–10）','最低預估差額 %','最低整批差額 NT$','整輪每日最低差額 NT$','批量最低日銷（至少 10）','Market.CSGO 額外費 %','掃描間隔分鐘（15–180）','每天模擬一次（1 開 0 關）','依實績調權重（1 開 0 關）']
         def save(*vals):
-            p=dict(zip(policy(),map(number,vals)))
+            p=dict(cfg,**dict(zip(policy(),map(number,vals))))
             if not (p['reserve']<=90 and 1<=p['share']<=100 and 1<=p['participation']<=10 and p['bulk']>=10 and 15<=p['interval']<=180 and p['paper'] in (0,1) and p['adapt'] in (0,1)):raise ValueError()
             writefile(folder/'strategy5.json',p);cfg.update(p);picks.clear();render()
         form('風險偏好',[(l,int(cfg[k]) if type(cfg[k])==bool else cfg[k]) for l,k in zip(labels,policy())],save)
@@ -820,7 +863,7 @@ def main():
         sync=tk.BooleanVar(value=auth['sync'])
         ttk.Checkbutton(w,text='更新時嘗試讀取 CSFloat 餘額',variable=sync).pack(anchor='w')
         summary=tk.BooleanVar(value=auth['summary'])
-        ttk.Checkbutton(w,text='啟動及有結果時傳摘要，空榜每天最多一次',variable=summary).pack(anchor='w')
+        ttk.Checkbutton(w,text='啟動及每輪結束都傳摘要（含沒找到商品）',variable=summary).pack(anchor='w')
         def save():
             if busy:return msg('本輪結束後再儲存。')
             nonlocal auth,bal
@@ -833,7 +876,7 @@ def main():
                 if not new['capital'] or not new['budget']:raise ValueError()
                 writefile(folder/'radar3.dpapi',new,True)
             except Exception as ex:return messagebox.showerror('未儲存','請檢查數值與 Windows 加密。 '+reason(ex),parent=w)
-            auth=new;bal=None;picks.clear();session.block=False;issue.set('');
+            auth=new;bal=None;picks.clear();session.block=False;session.offers.clear();issue.set('');
             for amount,b in budget_buttons.items():b.configure(style='Go.TButton' if amount==auth['capital'] else 'TButton')
             w.destroy();header();wallet();render();msg('已儲存，下次查詢套用。')
         line=bar(w);btn(line,'儲存設定',save,True)
@@ -882,7 +925,7 @@ def main():
                 amount=auth['money'][i]
                 v.set('NT$%s · 手填'%amount if amount else '未取得')
     def funds():
-        if busy:return msg("請先按停止並等待本輪結束。")
+        if busy:return msg('請等本輪結束再修改。')
         w=popup('平台餘額  /  手動紀錄')
         ttk.Label(w,text='填入各平台可用台幣，空白表示未知。CSFloat 查詢成功時優先顯示線上數字。',wraplength=440).pack()
         fields=[]
@@ -909,12 +952,14 @@ def main():
         r=next((r for r in picks if r['name']==n),None)
         if r:
             q=len(r['units'])
-            text=f"{n}\nCSFloat 買 {q} 件（含入金預留）NT${r['cost']:.2f}\nSteam 錢包估收 NT${r['net']:.2f}，差額 +{r['gain']:.2f}（{r['roi']:+.1%}）\n"
+            text=f"{n}\n{r['venue']} 買 {q} 件（含入金預留）NT${r['cost']:.2f}\nSteam 錢包估收 NT${r['net']:.2f}，差額 +{r['gain']:.2f}（{r['roi']:+.1%}）\n"
             text+=f"Steam 近七天逐日成交 {r['days']} 件，資料來源 {r['src']}。\n"
             text+='按各檔求購量配對，預留跌價 5%。錢包不能提現。保護期後請重查。'
             m=r['metrics']
             text+=f"\n{r['venue']}｜{r['why']}｜估計保護期 7 天＋售出 {r['sell']} 天（日銷 1% 情境）\n以 {r['cycle']} 天試算，日均錢包差額 {r['gain']/r['cycle']:.2f} 元，平均差額率 {r['roi']/r['cycle']:+.2%}，歷史權重 ×{r['weight']:.2f}"
             if m:text+=f"\n30 天有 {m['active']} 天成交，共 {m['volume']} 件，日價變異係數 {m['cv']:.1%}，週變動 {m['jump']:+.1%}"
+            if r['rate']:text+=f"\n扣費換回 {r['rate']:g}% 時，現金淨差額約 {r['profit']:+.2f} 元。"
+            else:text+=f"\n保本至少要換回 {math.ceil(1000*r['cost']/r['net'])/10:.1f}%。現金利潤未知。"
             text+='\n若跌 10% / 20% / 30%，整批差額 '+ ' / '.join(f'{v:+.2f}' for v in r['stress'])
             text+='\n有貨報價（單件含費） '+ '、'.join(f'{v} {p/100:.2f}' for p,v in sorted(r['choices']))
         else:text+=blocked.get(n,'尚未入選，請確認資料和預算。')
@@ -951,10 +996,20 @@ def main():
         if mode=='top':
             title,hint=plain(picks,issue.get(),auth['capital'])
             verdict.set(title);explain.set(hint)
-            if not picks:empty_hint.place(relx=.5,rely=.53,anchor='center')
+            if not picks:
+                inspectable=[n for n in flow if eligible(n) and n in blocked]
+                if inspectable:
+                    for k,label in zip('abcdef',['本輪跳過，不建議買','週銷量','單件成本','錢包估收','單件差額','沒入選的原因']):tree.heading(k,text=label)
+                    for n in sorted(inspectable,key=lambda n:n not in live)[:8]:
+                        cost=live[n][0]*fx*(1+auth['entry']/100) if n in live else None
+                        net=flow[n][1][0][0] if flow[n][1] else None
+                        put(n,[display(n),sum(flow[n][0]),f'${cost:.2f}' if cost else '—',f'${net:.2f}' if net else '—',f'{net-cost:+.2f}' if cost and net else '—',blocked[n]])
+                else:empty_hint.place(relx=.5,rely=.53,anchor='center')
+            elif picks[0]['rate']:tree.heading('e',text='估計現金差額')
+            else:tree.heading('e',text='保本需換回')
             for i,r in enumerate(picks,1):
                 n=r['name'];tone=r['tone']
-                put(n,[display(n),len(r['units']),f"${r['cost']:.2f}",f"${r['net']:.2f}",f"+${r['gain']:.2f} ({r['roi']:.0%})",f"{sum(r['days']):,} 件"],tone=tone)
+                put(n,[display(n),len(r['units']),f"${r['cost']:.2f}",f"${r['net']:.2f}",f"+${r['profit']:.2f}" if r['rate'] else f"{math.ceil(1000*r['cost']/r['net'])/10:.1f}%",f"{sum(r['days']):,} 件"],tone=tone if r['rate'] else None)
             counter.set(f'{len(picks)} 款' if picks else '')
             helptext.set('雙擊看哪裡買和為什麼入選。金額都是台幣，Steam 餘額無法直接提現。' if picks else '只看貼紙、箱子和膠囊。沒有合適的就留著預算。')
         else:
@@ -1024,7 +1079,7 @@ def main():
 
             if timer:root.after_cancel(timer);timer=None
             if mode=='auto':auto=True;toggle.configure(text=f'自動掃描 · {cfg["interval"]:g} 分')
-            if mode!='next':session.block=False
+            if mode!='next':session.block=False;session.offers.clear()
             live.clear();market.clear();flow.clear();picks.clear();blocked.clear();issue.set('');render()
             verdict.set('正在找好賣的商品…');explain.set('先看 Steam 成交量，再查預算內的價格。')
         cancel.clear();busy=True
@@ -1054,7 +1109,7 @@ def main():
             if op=='flow':flow.clear();flow.update(x)
             if op=='delivery':
                 channel,line=x;history.append(line);receipts[channel]=line
-                receipt.set('Discord '+str(sum('已收件' in item for item in receipts.values()))+'/4 已回執 · 詳見紀錄')
+                receipt.set(line)
                 try:writefile(folder/'discord-status.json',dict(date=now().isoformat(),channels=receipts))
                 except OSError:log('Discord 狀態寫入失敗')
             if op=='upgrade':
@@ -1081,8 +1136,20 @@ def main():
         root.after(150,tick)
     history=list(warnings)+['上次通知 '+str(v) for v in rt.read(folder/'discord-status.json',{}).get('channels',{}).values()]
     receipt=StringVar(value='Discord 等待回覆' if auth['hooks'][2] else '每日損益未設定，請到設定貼上網址')
+    def notify_page():
+        z=popup('Discord 通知狀態')
+        ttk.Label(z,text='已收件表示訊息已送到頻道，手機推播另由 Discord 控制。').pack(anchor='w')
+        view=StringVar()
+        ttk.Label(z,textvariable=view,justify='left').pack(anchor='w',pady=10)
+        def refresh():
+            if not z.winfo_exists():return
+            view.set('\n\n'.join(receipts.get(i,name+(' · 尚待測試' if auth['hooks'][i] else ' · 尚未設定')) for i,name in enumerate(channels)))
+            z.after(700,refresh)
+        refresh()
+        line=bar(z);btn(line,'測試四個頻道',ping,True)
+        btn(line,'修改通知設定',lambda:(z.destroy(),settings()))
     def ping():
-        if not any(auth['hooks']):return settings()
+        if not any(auth['hooks']):return messagebox.showinfo('Discord','尚未設定，請按「修改通知設定」。')
         if not messagebox.askyesno('測試 Discord','向所有已存的頻道各傳一則測試訊息？'):return
         def task():
             result=[post(auth,i,'【通知測試】'+channels[i]) for i in range(4)]
@@ -1119,6 +1186,8 @@ def main():
     ttk.Label(quick,text='預算').pack(side='left',padx=4)
     for v in (1000,2000,3000):budget_buttons[v]=btn(quick,f'NT${v:,}',lambda v=v:quickscan(v),v==auth['capital'])
     btn(quick,'重新查價',lambda:quickscan(auth['capital']))
+    btn(quick,'填餘額',funds)
+    btn(quick,'換現比例',cash_settings)
     overview()
     row=bar(mainbox)
     nav={k:btn(row,name,lambda k=k:switch(k)) for k,name in [('top','今日建議'),('market','查商品'),('watch','追蹤清單')]}
@@ -1159,7 +1228,7 @@ def main():
     tree.bind('<Double-1>',detail)
     for var in (search,grade,category,budget,order):var.trace_add('write',render)
     bottom=ttk.Frame(mainbox);bottom.pack(side='bottom',fill='x',before=panel,pady=3)
-    ttk.Button(bottom,text='測試 Discord',command=ping).pack(side='left')
+    ttk.Button(bottom,text='Discord 狀態與測試',command=notify_page).pack(side='left')
     ttk.Label(bottom,textvariable=receipt,foreground=dim).pack(side='left',padx=6)
     ttk.Label(bottom,textvariable=updateinfo,foreground=dim).pack(side='left')
     ttk.Button(bottom,text='縮到系統匣',command=hide).pack(side='right')

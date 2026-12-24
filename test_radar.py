@@ -70,7 +70,6 @@ class Test(unittest.TestCase):
         assert rows and sum(y['cost'] for y in rows)<=800
         assert all(y['metrics']['active']>=25 and y['cycle']>=16 for y in rows)
         queries.clear();sess.steam_until=now+1800;sess.scan(cfg());assert not queries
-if __name__=='__main__':unittest.main()
 
 class DiscordTest(unittest.TestCase):
  def test_hooks(self):
@@ -93,4 +92,33 @@ class Simple(unittest.TestCase):
  def test_empty(self):
     self.assertEqual(r.plain([], '這輪先不買。每天至少多 NT$10 的 Steam 餘額。',1000)[0],'這輪先不買')
     self.assertIn('沒查完',r.plain([],'Steam 暫停查詢',1000)[0])
-    self.assertIn('核價',r.plain(score(),'',1000)[0])
+    self.assertIn('現金利潤未知',r.plain(score(),'',1000)[0])
+
+class Fixes(unittest.TestCase):
+ def test_rate(self):
+    c=cfg(); c['metrics'][N]=dict(active=30,volume=12000,cv=.08,jump=.01)
+    lots={N:{str(i):20 for i in range(20)}}
+    flow={N:([400]*7,[(40,20)],time.time(),r.PUBLIC)}
+    c['cfg']['cashrate']=45; self.assertFalse(r.rank(lots,flow,1,c))
+    c['cfg']['cashrate']=80; z=r.rank(lots,flow,1,c);self.assertEqual(z[0]['profit'],240)
+ def test_empty_twice(self):
+    with tempfile.TemporaryDirectory() as d, patch.object(r,'folder',Path(d)),patch.object(r,'free_scan',return_value=([],{N:([1]*7,[(4,10)],time.time(),r.PUBLIC)},'')),patch.object(r,'digest',return_value=True) as send:
+        s=r.Session();s.lastmarket=time.time()
+        for _ in range(2):s.scan(cfg())
+        self.assertEqual(send.call_count,2)
+ def test_overlap(self):
+    import threading
+    done=threading.Event()
+    def scan(s,c,active,fx,started,ready):
+        names=[N,'Recoil Case']
+        c['metrics']={n:dict(active=30,volume=12000,cv=.08,jump=.01) for n in names}
+        ready(N);self.assertTrue(done.wait(2));ready(names[1])
+        return names,{n:([400]*7,[(40,20)],time.time(),r.PUBLIC) for n in names},''
+    def fetch(url,key):
+        if done.is_set():raise r.error.HTTPError('',403,'',{},None)
+        done.set()
+        return {'data':[dict(item=dict(market_hash_name=N),price=2000,type='buy_now',id=str(i)) for i in range(20)]}
+    with tempfile.TemporaryDirectory() as d,patch.object(r,'folder',Path(d)),patch.object(r,'free_scan',scan),patch.object(r,'fetch',fetch),patch.object(r,'digest') as send,patch.object(r,'post'):
+        s=r.Session();s.lastmarket=time.time();s.scan(cfg())
+        self.assertTrue(s.block);self.assertIn(N,send.call_args.args[1])
+if __name__=='__main__':unittest.main()
